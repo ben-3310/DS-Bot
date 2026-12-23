@@ -13,6 +13,7 @@ import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { inlineUntrusted } from '../../shared/quoted-text-fence.js'
 import { REPLY_KIND, shouldHideSilentText, SOURCE_KIND } from '../constants.js'
 import { IM_CHANNEL_SOURCE_KIND, isContextOnlySource } from '../context-messages.js'
+import { createDirect } from './direct.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
 import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
 import { resolveOutboundFile } from './outbound-files.js'
@@ -5002,4 +5003,8 @@ export function install(rt) {
   Object.assign(rt, { imView, imStatusView, imViaView, questionImWithheld, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
     taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
   })
+
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('dsBotIm', createDirect({ rt, connections, runners, paired, bindingOf, usable: canStartConnection, track: trackOutbound, stopped: () => stopped }))
+  }
 }
