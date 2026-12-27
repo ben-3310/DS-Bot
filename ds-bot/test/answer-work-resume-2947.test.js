@@ -490,7 +490,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       llmCalls: env.llmCalls.map(c => `${c.sessionId}#${c.callIndex}`),
       phases: { mainPhase, workerPhase },
     })
-    // Hang watchdog for the whole multi-turn flow (6 model calls over 2 Sessions,
+    // Hang watchdog for the whole multi-turn flow (multiple model calls over 2 Sessions,
     // each turn durably persisted: JSONL session log, coordination SQLite commits,
     // ledger appends, handoff result files). Not a performance bound: both waits resolve
     // on their signal. Windows CI exhausted the former 6s polling budget during a
