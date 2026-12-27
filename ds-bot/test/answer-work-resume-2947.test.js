@@ -59,6 +59,26 @@ async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 15) {
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
 }
 
+// Awaits an explicit completion signal, bounded only by a hang watchdog. A passing run
+// resolves on the signal itself, so the bound never adds time; a hang fails with the
+// flow's state rather than a bare runner timeout.
+async function awaitSignal(promise, { deadline, label, state }) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`timed out waiting for ${label}; state: ${JSON.stringify(state())}`)),
+          Math.max(0, deadline - Date.now()),
+        )
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function* textStream(text) {
   yield { type: 'block-start', index: 0, blockType: 'text' }
   yield { type: 'text-delta', index: 0, text }
@@ -384,6 +404,11 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     let mainPhase = 0
     let injectedStaleFallback = false
     let envRef
+    // Explicit completion signals for the two causal milestones of this flow, instead of
+    // polling: the delegated work's settlement commit, then Main's model call carrying the
+    // delivered result.
+    const workerWorkSettled = Promise.withResolvers()
+    const mainReceivedFinal = Promise.withResolvers()
 
     const env = await bootRealRuntime('real-ask-answer', {
       bots: {
@@ -392,6 +417,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       },
       llmHandler: async function* (options, entry) {
         if (options.sessionId === 'sess-main') {
+          if (entry.userTexts.some(t => t.includes('FINAL_REPORT_2947'))) mainReceivedFinal.resolve()
           const lastUser = entry.userTexts.at(-1) ?? ''
           if (mainPhase === 0) {
             mainPhase = 1
@@ -451,19 +477,45 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     })
     envRef = env
 
+    // `rt.onWorkSettled` fires right after the settlement transaction commits (every
+    // coordination handle reports through it), so the status read below observes the
+    // committed outcome. Resolving on any outcome lets a failed/stopped settlement report
+    // itself through the assertions instead of hiding behind a timeout.
+    const offSettled = env.rt.onWorkSettled((payload) => {
+      if (payload?.work?.botId === 'worker' && payload.work.kind !== 'foreground') workerWorkSettled.resolve(payload)
+    })
+    const workerWorks = () => env.rt.coordDb.listWorks({ botId: 'worker', limit: 10 }).filter(w => w.kind !== 'foreground')
+    const flowState = () => ({
+      works: workerWorks().map(w => ({ workId: w.workId, status: w.status })),
+      llmCalls: env.llmCalls.map(c => `${c.sessionId}#${c.callIndex}`),
+      phases: { mainPhase, workerPhase },
+    })
+    // Hang watchdog for the whole multi-turn flow (6 model calls over 2 Sessions,
+    // each turn durably persisted: JSONL session log, coordination SQLite commits,
+    // ledger appends, handoff result files). Not a performance bound: both waits resolve
+    // on their signal. Windows CI exhausted the former 6s polling budget during a
+    // 14.3s test run; this scenario has no six-second latency requirement.
+    // 60s stays well under the 120s `--test-timeout`, so a genuine hang still fails
+    // here with `flowState` instead of as a bare runner timeout.
+    const deadline = Date.now() + 60_000
+
     const mainAgent = env.ctx.agents.get('sess-main')
     mainAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Ask Builder to ship feature X' }], source: { kind: 'user' } }))
 
-    await waitUntil(() => {
-      const works = env.rt.coordDb.listWorks({ botId: 'worker', limit: 10 }).filter(w => w.kind !== 'foreground')
-      return works.length === 1 && works[0].status === 'done'
-    })
+    try {
+      await awaitSignal(workerWorkSettled.promise, { deadline, label: 'the delegated work to settle', state: flowState })
+    } finally {
+      offSettled()
+    }
 
-    const workerWork = env.rt.coordDb.listWorks({ botId: 'worker', limit: 10 }).find(w => w.kind !== 'foreground')
+    const works = workerWorks()
+    assert.equal(works.length, 1, JSON.stringify(flowState()))
+    const workerWork = works[0]
     assert.equal(workerWork.status, 'done')
     assert.match(workerWork.resultSummary ?? '', /FINAL_REPORT_2947/)
 
-    await waitUntil(() => env.llmCalls.some(c => c.sessionId === 'sess-main' && c.userTexts.some(t => t.includes('FINAL_REPORT_2947'))))
+    await awaitSignal(mainReceivedFinal.promise, { deadline, label: 'Main to receive FINAL_REPORT_2947', state: flowState })
+    assert.ok(env.llmCalls.some(c => c.sessionId === 'sess-main' && c.userTexts.some(t => t.includes('FINAL_REPORT_2947'))))
   })
 
   it('recovers a work stranded in running with an open ask wait when answer_work runs', async () => {
