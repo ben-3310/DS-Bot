@@ -711,6 +711,175 @@ test('gateway refuses to record id-less initialize and rejects empty result even
   assert.equal(recoveries, 2, 'empty result: {} without protocolVersion must always reject re-init and trigger recovery')
 })
 
+// MCP 2026-07-28 routes requests by headers that mirror the JSON-RPC body:
+// Mcp-Method for every request, Mcp-Name for tools/call (and other named calls), and
+// Mcp-Param-* for tool arguments the tool's inputSchema maps to headers. Servers such
+// as GitHub refuse a modern request without them (HTTP 400, JSON-RPC -32020), and the
+// SDK then falls back to legacy initialize, so a gateway that drops them still looks
+// "ready" while modern negotiation is broken. This upstream enforces them the same way.
+const MODERN_VERSION = '2026-07-28'
+const UPSTREAM_TOKEN = 'Bearer upstream-token'
+
+const routingUpstream = async (t) => {
+  const seen = []
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      seen.push({ headers: req.headers, rpc })
+      const reject = (message) => {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32020, message } }))
+      }
+      if (req.headers.authorization !== UPSTREAM_TOKEN) {
+        res.writeHead(401).end()
+        return
+      }
+      if (req.headers['mcp-protocol-version'] === MODERN_VERSION) {
+        if (req.headers['mcp-method'] === undefined) return reject('missing required Mcp-Method header')
+        if (req.headers['mcp-method'] !== rpc.method) return reject('Mcp-Method header does not match body')
+        if (rpc.method === 'tools/call') {
+          if (req.headers['mcp-name'] === undefined) return reject('missing required Mcp-Name header')
+          if (req.headers['mcp-name'] !== rpc.params?.name) return reject('Mcp-Name header does not match body')
+          for (const [key, value] of Object.entries(rpc.params?.arguments ?? {})) {
+            const header = req.headers[`mcp-param-${key.toLowerCase()}`]
+            if (header === undefined) return reject(`missing required Mcp-Param-${key} header`)
+            if (header !== String(value)) return reject(`Mcp-Param-${key} header does not match body`)
+          }
+        }
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-protocol-version': MODERN_VERSION })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { ok: rpc.method } }))
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close() })
+  const gw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${upstream.address().port}/mcp`, headers: { Authorization: UPSTREAM_TOKEN } }),
+    readOnly: () => false,
+    onUnauthorized: async () => false,
+  })
+  await gw.listen()
+  t.after(() => gw.close())
+  return { gw, seen }
+}
+
+// Headers the mounted mcp-client may carry that belong to the local hop only.
+const downstreamOnly = {
+  cookie: 'dsbot-session=local-cookie',
+  'x-dsbot-arbitrary': 'local-only',
+  'x-forwarded-for': '10.0.0.7',
+  'mcp-unlisted': 'not-a-routing-header',
+  'mcp-param-': 'empty-name',
+  'mcp-parameter': 'not-a-routing-header',
+}
+
+const assertNoDownstreamLeak = (headers, nonce) => {
+  assert.equal(headers.authorization, UPSTREAM_TOKEN, 'the upstream credential must stay the one Authorization sent')
+  for (const name of Object.keys(downstreamOnly)) assert.equal(headers[name], undefined, `${name} must not reach upstream`)
+  assert.equal(JSON.stringify(headers).includes(nonce), false, 'the gateway nonce must never reach upstream')
+}
+
+test('a 2026-07-28 server/discover reaches upstream with its Mcp-Method routing header', async (t) => {
+  const { gw, seen } = await routingUpstream(t)
+  const response = await fetch(gw.urlFor('github'), {
+    method: 'POST',
+    headers: {
+      ...gw.headers(),
+      ...downstreamOnly,
+      accept: 'application/json, text/event-stream',
+      'content-type': 'application/json',
+      'mcp-protocol-version': MODERN_VERSION,
+      'mcp-method': 'server/discover',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'server/discover', params: {} }),
+  })
+  const answer = await response.json()
+  assert.equal(response.status, 200, JSON.stringify(answer))
+  assert.deepEqual(answer, { jsonrpc: '2.0', id: 1, result: { ok: 'server/discover' } })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].headers['mcp-method'], 'server/discover')
+  assert.equal(seen[0].headers['mcp-protocol-version'], MODERN_VERSION)
+  assertNoDownstreamLeak(seen[0].headers, gw.nonce)
+})
+
+test('a 2026-07-28 tools/call reaches upstream with Mcp-Method, Mcp-Name and every mapped Mcp-Param header', async (t) => {
+  const { gw, seen } = await routingUpstream(t)
+  const response = await fetch(gw.urlFor('github'), {
+    method: 'POST',
+    headers: {
+      ...gw.headers(),
+      ...downstreamOnly,
+      accept: 'application/json, text/event-stream',
+      'content-type': 'application/json',
+      'mcp-protocol-version': MODERN_VERSION,
+      'mcp-method': 'tools/call',
+      'mcp-name': 'create_issue',
+      // Names come from the tool's inputSchema mapping, so the gateway cannot know
+      // them in advance: two unrelated ones prove the whole family is forwarded.
+      'Mcp-Param-Owner': 'octo-org',
+      'Mcp-Param-Repo': 'hello-world',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'create_issue', arguments: { owner: 'octo-org', repo: 'hello-world' } } }),
+  })
+  const answer = await response.json()
+  assert.equal(response.status, 200, JSON.stringify(answer))
+  assert.deepEqual(answer, { jsonrpc: '2.0', id: 2, result: { ok: 'tools/call' } })
+  assert.equal(seen.length, 1)
+  const forwarded = seen[0].headers
+  assert.equal(forwarded['mcp-method'], 'tools/call')
+  assert.equal(forwarded['mcp-name'], 'create_issue')
+  assert.equal(forwarded['mcp-param-owner'], 'octo-org')
+  assert.equal(forwarded['mcp-param-repo'], 'hello-world')
+  assertNoDownstreamLeak(forwarded, gw.nonce)
+})
+
+test('read-only rejects routing headers that disagree with the inspected method or tool', async (t) => {
+  const seen = []
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      seen.push(rpc)
+      const result = rpc.method === 'tools/list'
+        ? { tools: [{ name: 'read', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] }
+        : { content: [{ type: 'text', text: 'ok' }] }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }))
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close() })
+  const gw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${upstream.address().port}/mcp`, headers: {} }),
+    readOnly: () => true,
+    onUnauthorized: async () => false,
+  })
+  await gw.listen()
+  t.after(() => gw.close())
+  const call = async (method, routing) => {
+    const response = await fetch(gw.urlFor('github'), {
+      method: 'POST',
+      headers: { ...gw.headers(), 'content-type': 'application/json', 'mcp-protocol-version': MODERN_VERSION, ...routing },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 8, method, params: { name: 'read', arguments: {} } }),
+    })
+    return response.json()
+  }
+  assert.ok((await call('tools/list', { 'mcp-method': 'tools/list' })).result)
+  assert.ok((await call('tools/call', { 'mcp-method': 'tools/call', 'mcp-name': 'read' })).result)
+  const allowedHits = seen.length
+  for (const routing of [
+    { 'mcp-method': 'tools/call', 'mcp-name': 'write' },
+    { 'mcp-method': 'resources/read', 'mcp-name': 'read' },
+  ]) {
+    const answer = await call('tools/call', routing)
+    assert.equal(answer.error?.code, -32600)
+    assert.equal(seen.length, allowedHits, 'mismatched routing must be refused before reaching upstream')
+  }
+})
+
 test('transparent re-init refuses a forbidden connector URL with 502 and recovers once fixed', async (t) => {
   let hits = 0
   let activeSid = null
