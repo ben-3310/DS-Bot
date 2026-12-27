@@ -163,6 +163,38 @@ const waitFor = async (check) => {
   throw new Error(`condition did not become true: ${JSON.stringify(check())}`)
 }
 
+// Parks the first transactional save after the real store has published and
+// committed it, but before its caller resumes, and exposes that moment as a
+// promise. Polling memory for the commit instead races a real write that does
+// two fsyncs (flushed temp file plus directory sync), so its latency is disk-bound
+// and has no useful upper bound on a loaded CI runner.
+function holdAfterFirstTransactionalCommit(rt) {
+  const realSave = rt.save
+  const hold = deferred()
+  let markCommitted
+  let markFailed
+  const committed = new Promise((resolve, reject) => { markCommitted = resolve; markFailed = reject })
+  committed.catch(() => {})
+  let delayed = false
+  rt.save = async (options = {}) => {
+    const transactional = typeof options.stage === 'function'
+    let result
+    try {
+      result = await realSave(options)
+    } catch (error) {
+      if (transactional && !delayed) markFailed(error)
+      throw error
+    }
+    if (transactional && !delayed) {
+      delayed = true
+      markCommitted()
+      await hold.promise
+    }
+    return result
+  }
+  return { committed, release: hold.resolve, restore: () => { rt.save = realSave } }
+}
+
 test('an Always grant transaction vetoes a cancelled call before commit and never executes it', async (t) => {
   const { rt, gate } = await boot(t, { level: 'foreground' })
   const ac = new AbortController()
@@ -200,23 +232,18 @@ test('an Always grant transaction vetoes a queued downgrade before commit and ne
 test('a driver Always grant committed while a downgrade queues is still refused before provider execution', async (t) => {
   const { rt, gate } = await boot(t, { level: 'foreground' })
   const { pending, ask } = await openAsk(rt, gate, { callId: 'c-postgrant-downgrade' })
-  const realSave = rt.save
-  const hold = deferred()
-  let delayed = false
-  rt.save = async (options = {}) => {
-    const result = await realSave(options)
-    if (typeof options.stage === 'function' && !delayed) {
-      delayed = true
-      await hold.promise
-    }
-    return result
+  const save = holdAfterFirstTransactionalCommit(rt)
+  try {
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+    await save.committed
+    assert.notEqual(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined)
+    const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+    save.release()
+    assert.equal(await off, true)
+  } finally {
+    save.release()
+    save.restore()
   }
-  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
-  await waitFor(() => rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'] !== undefined)
-  const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
-  hold.resolve()
-  assert.equal(await off, true)
-  rt.save = realSave
   const outcome = await pending
   assert.equal(outcome.kind, 'deny')
   assert.match(outcome.reason, /newer computer-use level|cannot run click/)
@@ -233,23 +260,18 @@ test('the native macOS ask path rechecks a queued downgrade after its grant comm
   }, async () => assert.fail('computerConsent should answer'))
   await tick()
   const ask = Object.values(rt.computerLive().asks)[0]
-  const realSave = rt.save
-  const hold = deferred()
-  let delayed = false
-  rt.save = async (options = {}) => {
-    const result = await realSave(options)
-    if (typeof options.stage === 'function' && !delayed) {
-      delayed = true
-      await hold.promise
-    }
-    return result
+  const save = holdAfterFirstTransactionalCommit(rt)
+  try {
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+    await save.committed
+    assert.notEqual(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
+    const view = rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+    save.release()
+    assert.equal(await view, true)
+  } finally {
+    save.release()
+    save.restore()
   }
-  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
-  await waitFor(() => rt.botOf('w1').computer?.apps?.['com.apple.Notes'] !== undefined)
-  const view = rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
-  hold.resolve()
-  assert.equal(await view, true)
-  rt.save = realSave
   assert.deepEqual(await answering, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] })
   assert.equal(rt.botOf('w1').computer?.level, 'view')
   assert.notEqual(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined, 'the committed grant may remain, but it cannot authorize this execution')
@@ -291,24 +313,19 @@ test('a committed Full answer settles before the real store post-rename stat win
 test('setLevel full does not resolve old asks when a newer downgrade queues behind its commit', async (t) => {
   const { rt, gate } = await boot(t)
   const { pending, ask } = await openAsk(rt, gate, { callId: 'c-settings-full-downgrade' })
-  const realSave = rt.save
-  const hold = deferred()
-  let delayed = false
-  rt.save = async (options = {}) => {
-    const result = await realSave(options)
-    if (typeof options.stage === 'function' && !delayed) {
-      delayed = true
-      await hold.promise
-    }
-    return result
+  const save = holdAfterFirstTransactionalCommit(rt)
+  try {
+    const full = rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
+    await save.committed
+    assert.equal(rt.botOf('w1').computer?.level, 'full', 'the Full write has committed before the downgrade is issued')
+    const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+    save.release()
+    assert.equal(await full, true)
+    assert.equal(await off, true)
+  } finally {
+    save.release()
+    save.restore()
   }
-  const full = rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
-  await waitFor(() => rt.botOf('w1').computer?.level === 'full')
-  const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
-  hold.resolve()
-  assert.equal(await full, true)
-  assert.equal(await off, true)
-  rt.save = realSave
   assert.equal(Object.keys(rt.computerLive().asks).length, 1, 'the stale card must not be approved as Full behind the downgrade')
   assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' }), true)
   assert.equal((await pending).kind, 'deny')

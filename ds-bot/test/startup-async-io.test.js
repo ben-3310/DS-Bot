@@ -1788,45 +1788,81 @@ test('Review fix 3: memory dispose waits for in-flight pruneMemorySnapshots and 
   const orphanFile = join(snapshotsDir, 'orphan-dispose.md')
   writeFileSync(orphanFile, 'orphan snapshot')
 
-  const ctx = fakeContext()
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
-
-  const rt = createRuntime(ctx, { home, memoryReview: false })
-  assert.equal(typeof rt.pruneMemorySnapshots, 'function')
-  assert.equal(rt.pruneMemorySnapshotsAsync, undefined, 'duplicate pruneMemorySnapshotsAsync alias should be removed')
-  await rt.load()
-  // Wait for initial startup prune, then re-seed the orphan file for deterministic barrier testing.
-  await rt.pruneMemorySnapshots()
-  writeFileSync(orphanFile, 'orphan snapshot for dispose test')
-
+  // The unlink hook is installed before the runtime exists. The startup prune
+  // (load -> recover -> prune) is not exposed and runs next to the explicit one
+  // below. If the hook went in later, that prune's unlink of the orphan could
+  // already be with libuv, unpatched, and remove the re-seeded file with nothing
+  // watching. Then the trapped prune would find no orphan and the test would hang.
+  // During startup the hook only passes calls through and counts the ones in
+  // flight. Re-seeding waits until none are left, so every later unlink of the
+  // orphan goes through the trap.
   const atUnlink = Promise.withResolvers()
   const resumeUnlink = Promise.withResolvers()
-  let paused = false
+  /** @type {Set<Promise<void>>} */
+  const startupUnlinks = new Set()
+  let phase = 'startup'
   const restoreUnlink = patchFsp('unlink', original => async (path, ...args) => {
-    if (String(path) === orphanFile && !paused) {
-      paused = true
+    if (String(path) !== orphanFile) return original(path, ...args)
+    if (phase === 'startup') {
+      const pending = original(path, ...args)
+      startupUnlinks.add(pending)
+      try {
+        return await pending
+      } finally {
+        startupUnlinks.delete(pending)
+      }
+    }
+    if (phase === 'trap') {
+      phase = 'paused'
       atUnlink.resolve()
       await resumeUnlink.promise
     }
     return original(path, ...args)
   })
 
-  try {
-    const pruning = rt.pruneMemorySnapshots()
-    await atUnlink.promise
-    let disposed = false
-    const disposing = ctx.dispose().then(() => { disposed = true })
-    // Give microtasks/timers a chance to run: dispose MUST still be waiting for the in-flight unlink.
-    await new Promise(resolve => setTimeout(resolve, 30))
-    assert.equal(disposed, false, 'ctx.dispose() must wait for in-flight pruneMemorySnapshots()')
-
-    resumeUnlink.resolve()
-    await Promise.all([pruning, disposing])
-    assert.equal(disposed, true)
-  } finally {
+  const ctx = fakeContext()
+  let pruning
+  let disposing
+  t.after(async () => {
+    // Free a trapped unlink first so the prune, and the dispose waiting on it,
+    // can finish before the home is removed, even when an assertion failed.
     resumeUnlink.resolve()
     restoreUnlink()
-  }
+    // fakeContext drains its disposer list on the first call; a second call alone
+    // cannot wait for disposal already started by the assertion below.
+    await Promise.allSettled([pruning, disposing, ctx.dispose()])
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const rt = createRuntime(ctx, { home, memoryReview: false })
+  assert.equal(typeof rt.pruneMemorySnapshots, 'function')
+  assert.equal(rt.pruneMemorySnapshotsAsync, undefined, 'duplicate pruneMemorySnapshotsAsync alias should be removed')
+  await rt.load()
+  await rt.pruneMemorySnapshots()
+  // The startup prune may still have its unlink of the orphan in flight. Drain it
+  // so nothing can remove the re-seeded file outside the trap.
+  while (startupUnlinks.size > 0) await Promise.allSettled([...startupUnlinks])
+  assert.equal(existsSync(orphanFile), false, 'startup and explicit prunes must remove the orphan snapshot')
+  // No await between re-seeding and arming the trap. Any later prune that finds
+  // the file, whether the one below or a late startup prune, pauses at the trap.
+  writeFileSync(orphanFile, 'orphan snapshot for dispose test')
+  phase = 'trap'
+
+  pruning = rt.pruneMemorySnapshots()
+  // If no prune unlinks the orphan, fail here with a clear message instead of
+  // hanging until the runner times out.
+  const first = await Promise.race([atUnlink.promise.then(() => 'trapped'), pruning.then(removed => `settled without unlinking (removed ${removed})`)])
+  assert.equal(first, 'trapped', 'pruneMemorySnapshots() must reach the unlink of the re-seeded orphan')
+  let disposed = false
+  disposing = ctx.dispose().then(() => { disposed = true })
+  // Give microtasks/timers a chance to run: dispose MUST still be waiting for the in-flight unlink.
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(disposed, false, 'ctx.dispose() must wait for in-flight pruneMemorySnapshots()')
+  assert.equal(existsSync(orphanFile), true, 'the trapped unlink must not have run yet')
+
+  resumeUnlink.resolve()
+  await Promise.all([pruning, disposing])
+  assert.equal(disposed, true)
   assert.equal(existsSync(orphanFile), false)
 })
 
