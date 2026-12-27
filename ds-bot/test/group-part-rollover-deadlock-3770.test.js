@@ -68,6 +68,7 @@ async function startHost({
   stewardDecision,
   onFollowup,
   onSend,
+  schedulerReconcileIntervalMs,
 } = {}) {
   const root = reuseHome === undefined
     ? realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-3770-')))
@@ -263,6 +264,9 @@ async function startHost({
   }
 
   const rt = createRuntime(ctx, { home })
+  // The reconcile timer is armed by the first scheduler kick during load, so the interval
+  // must be set before then; 0 keeps the runtime's own sweep from racing explicit calls.
+  if (schedulerReconcileIntervalMs !== undefined) rt.schedulerReconcileIntervalMs = schedulerReconcileIntervalMs
   await rt.load()
   await rt.adoptLiveWork?.()
   rt.applyPermission = async () => {}
@@ -2677,6 +2681,10 @@ test('R2 P2-5 (#3770): simultaneous stalled background task:* and foreground DM 
 })
 
 test('R3 P0 (#3770): recoverStrandedRunningWorkAsync queries destination before old part, detects handoffPending info/joined, and inspectDeliveryStatusFromEvents clears stale targetTurn on step-1 re-queue', async (t) => {
+  // Every subcase asserts the direct result of an explicit `periodic_reconcile` call, so the
+  // runtime's own periodic sweep stays off: once a background tick proves a work held, it records
+  // held-part ownership and later explicit calls correctly short-circuit as `in_flight`.
+  //
   // Subcase A: mid-turn CONTEXT_WINDOW_EXCEEDED failure on old part A (`g-b1-1`) with
   // `handoffPending: true` (`handoffMeta.info` + `handoffMeta.joined`) stalled on A -> B (`g-b1-2`).
   // Old part A returns realistic failure events (NOT empty page()). Reconciler must hold both works
@@ -2685,7 +2693,7 @@ test('R3 P0 (#3770): recoverStrandedRunningWorkAsync queries destination before 
     const seed = makeGroupTeam()
     seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000, fallback: 'overflow' }] }
     seed.rooms.r1.sessions.b1 = 'g-b1-2'
-    const host = await startHost({ seed })
+    const host = await startHost({ seed, schedulerReconcileIntervalMs: 0 })
     t.after(async () => { await host.stop() })
     const { rt } = host
     const db = rt.coordDb
@@ -2885,7 +2893,7 @@ test('R3 P0 (#3770): recoverStrandedRunningWorkAsync queries destination before 
   // must clear stale `targetTurn` and return `queued` (NOT `{ status: 'completed', consumed: false }`),
   // so `recoverStrandedRunningWorkAsync` NEVER settles unexecuted work as empty `done`!
   {
-    const host = await startHost()
+    const host = await startHost({ schedulerReconcileIntervalMs: 0 })
     t.after(async () => { await host.stop() })
     const { rt } = host
     const db = rt.coordDb
@@ -2961,7 +2969,7 @@ test('R3 P0 (#3770): recoverStrandedRunningWorkAsync queries destination before 
     const seed = makeGroupTeam()
     seed.rooms.r1.segments = { b1: [{ sessionId: 'g-b1-1', endedAt: Date.now() - 2_000 }] }
     seed.rooms.r1.sessions.b1 = 'g-b1-2'
-    const host = await startHost({ seed })
+    const host = await startHost({ seed, schedulerReconcileIntervalMs: 0 })
     t.after(async () => { await host.stop() })
     const { rt } = host
     const db = rt.coordDb
