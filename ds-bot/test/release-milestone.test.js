@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -25,6 +25,7 @@ import {
 } from '../../scripts/check-release-milestone.mjs'
 import {
   discoverTopLevelTests,
+  matchRecordedFailedFiles,
   parseCliArgs,
   parseShardSpec,
   partitionTestFiles,
@@ -1951,6 +1952,88 @@ describe('Windows test shard runner', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('retries a flaky file when cwd is a symlink/junction alias of the realpath Node reports', () => {
+    // Node reports failing files by their resolved (symlink-free) module path, so a cwd alias
+    // such as macOS `/var/folders/...` (-> `/private/var/...`) must still map back to the selection.
+    const realDir = mkdtempSync(join(tmpdir(), 'dsb-shard-real-'))
+    const aliasParent = mkdtempSync(join(tmpdir(), 'dsb-shard-alias-'))
+    const aliasDir = join(aliasParent, 'alias')
+    try {
+      symlinkSync(realDir, aliasDir, 'junction')
+      assert.notEqual(realpathSync(aliasDir), aliasDir, 'fixture cwd must be an alias of its realpath')
+
+      const flakyCountPath = join(realDir, 'flaky-count.txt')
+      writeFileSync(join(realDir, 'flaky.test.js'), [
+        "import assert from 'node:assert/strict'",
+        "import { existsSync, writeFileSync } from 'node:fs'",
+        "import test from 'node:test'",
+        `const marker = ${JSON.stringify(flakyCountPath)}`,
+        "test('fails first then passes', () => {",
+        "  if (!existsSync(marker)) { writeFileSync(marker, '1'); assert.fail('transient flake') }",
+        '})',
+      ].join('\n'))
+      writeFileSync(join(realDir, 'pass.test.js'), [
+        "import test from 'node:test'",
+        "test('passes', () => {})",
+      ].join('\n'))
+
+      const { NODE_TEST_CONTEXT: _ignored, ...cleanEnv } = process.env
+      const logs = []
+      const outcome = runShardFiles({
+        files: ['pass.test.js', 'flaky.test.js'],
+        concurrency: 2,
+        timeoutMs: 30_000,
+        retries: 1,
+        cwd: aliasDir,
+        importModule: null,
+        env: cleanEnv,
+        log: line => logs.push(line),
+      })
+      assert.equal(outcome.status, 0, logs.join('\n'))
+      assert.deepEqual(outcome.flaked, ['flaky.test.js'])
+      assert.deepEqual(outcome.failed, [])
+      assert.ok(!logs.some(line => line.includes('refusing to retry')), logs.join('\n'))
+    } finally {
+      rmSync(aliasParent, { recursive: true, force: true })
+      rmSync(realDir, { recursive: true, force: true })
+    }
+  })
+
+  it('maps reported failing files across POSIX symlink aliases and Windows short-name/case/separator spellings', () => {
+    const selected = ['pass.test.js', 'flaky.test.js']
+
+    // macOS: cwd under the `/var` alias, Node reports the `/private/var` realpath (and vice versa for `/tmp`).
+    const darwinRealpaths = p => (/^\/(?:var|tmp)\//u.test(p) ? [`/private${p}`] : [p])
+    assert.deepEqual(
+      matchRecordedFailedFiles(['/private/var/folders/ab/T/dsb-x/flaky.test.js'], selected, '/var/folders/ab/T/dsb-x', { platform: 'darwin', realpaths: darwinRealpaths }),
+      { matched: ['flaky.test.js'], unmatched: [] },
+    )
+    assert.deepEqual(
+      matchRecordedFailedFiles(['/tmp/dsb-y/pass.test.js', 'flaky.test.js'], selected, '/private/tmp/dsb-y', { platform: 'darwin', realpaths: darwinRealpaths }),
+      { matched: ['pass.test.js', 'flaky.test.js'], unmatched: [] },
+    )
+    // POSIX stays case-sensitive and never maps a file from another directory.
+    assert.deepEqual(
+      matchRecordedFailedFiles(['/private/var/folders/ab/T/other/flaky.test.js', '/private/var/folders/ab/T/dsb-x/FLAKY.test.js'], selected, '/var/folders/ab/T/dsb-x', { platform: 'darwin', realpaths: darwinRealpaths }),
+      { matched: [], unmatched: ['/private/var/folders/ab/T/other/flaky.test.js', '/private/var/folders/ab/T/dsb-x/FLAKY.test.js'] },
+    )
+
+    // Windows CI: TEMP uses the 8.3 short name, Node reports the long name with different case/separators.
+    const winRealpaths = p => [p.replace(/\\RUNNER~1\\/iu, '\\runneradmin\\')]
+    const winCwd = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\dsb-x'
+    assert.deepEqual(
+      matchRecordedFailedFiles([
+        'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\dsb-x\\Flaky.test.js',
+        'c:/users/runneradmin/appdata/local/temp/dsb-x/pass.test.js',
+      ], selected, winCwd, { platform: 'win32', realpaths: winRealpaths }),
+      { matched: ['pass.test.js', 'flaky.test.js'], unmatched: [] },
+    )
+    assert.deepEqual(
+      matchRecordedFailedFiles(['C:\\Users\\runneradmin\\AppData\\Local\\Temp\\other\\flaky.test.js'], selected, winCwd, { platform: 'win32', realpaths: winRealpaths }),
+      { matched: [], unmatched: ['C:\\Users\\runneradmin\\AppData\\Local\\Temp\\other\\flaky.test.js'] },
+    )
   })
 })
 

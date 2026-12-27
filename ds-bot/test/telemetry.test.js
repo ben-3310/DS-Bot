@@ -1181,7 +1181,12 @@ test('telemetry blocks noteError and marks private-member rooms and private arch
 async function waitForPing(env, expectedCount, expectedDay) {
   for (let i = 0; i < 400; i += 1) {
     if (env.sent.length >= expectedCount && env.rt.telemetry.status().lastPingDay === expectedDay) {
-      await new Promise(r => setTimeout(r, 20))
+      // The background ping started by update() commits lastPingDay and then still holds its
+      // single-flight guard until its `await persist()` settles. A fixed sleep loses that race
+      // when disk I/O is slow (highly parallel suites), and the test's next explicit
+      // maybeSendDaily() returns false. A no-op update() persists behind the ping's write on the
+      // serialized save chain, so the ping's guard is released before this resolves.
+      await env.rt.telemetry.update({})
       return
     }
     await new Promise(r => setTimeout(r, 10))

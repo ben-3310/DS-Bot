@@ -157,6 +157,10 @@ test('PR #3128 R16 P1-1 & P2: two consecutive native turns (with/without idle an
 test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger appendFile EIO preserves native handoff and delivers both without losing A', { timeout: 30000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
+  // Register before the host's after hooks so failed assertions cannot leave its ledger
+  // flush waiting on one of our deliberately held writes during teardown.
+  let releaseTestHooks = () => {}
+  t.after(() => releaseTestHooks())
 
   const copiesOf = (text, needle) => String(text).split(needle).length - 1
   const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
@@ -173,7 +177,15 @@ test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger append
   const realAppendFile = installLedgerAppendHook()
   const appendAEntered = Promise.withResolvers()
   const releaseAppendA = Promise.withResolvers()
+  // After the one-shot EIO rolls back the original row, the host's orphan-handover retry
+  // (`reconstructOrphanedLedgerDispatch`) legitimately appends a brand-new durable replacement
+  // `dispatch: 'pending'` row for the same rpcId (new seq). Gate that first replacement append so
+  // the rollback of the ORIGINAL row is asserted at a fixed operation boundary instead of racing
+  // the 200ms retry timer against opener teardown.
+  const reconstructEntered = Promise.withResolvers()
+  const releaseReconstruct = Promise.withResolvers()
   let eioCount = 0
+  let reconstructAppends = 0
   realAppendFile.set(async (path, data, proceed) => {
     if (
       typeof path === 'string'
@@ -182,11 +194,16 @@ test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger append
       && data.includes(ridA)
       && data.includes('"dispatch":"pending"')
     ) {
-      appendAEntered.resolve()
-      await releaseAppendA.promise
       if (eioCount === 0) {
+        appendAEntered.resolve()
+        await releaseAppendA.promise
         eioCount += 1
         throw Object.assign(new Error('R16 P1-2 one-shot ledger appendFile EIO'), { code: 'EIO' })
+      }
+      reconstructAppends += 1
+      if (reconstructAppends === 1) {
+        reconstructEntered.resolve()
+        await releaseReconstruct.promise
       }
     }
     return proceed()
@@ -214,19 +231,23 @@ test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger append
     enteredMaint.resolve()
     return releaseMaint.promise
   })
-  t.after(() => {
+  releaseTestHooks = () => {
     realAppendFile.restore()
     offStream()
     releaseMaint.resolve()
     failA.resolve()
     releaseAppendA.resolve()
+    releaseReconstruct.resolve()
     host.holdGate.resolve()
-  })
+  }
 
   await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
   assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridA, text: textA })).body, { ok: true, value: true })
   round.nudge()
   await Promise.race([appendAEntered.promise, delay(5000).then(() => assert.fail('appendA not reached'))])
+  const initialPending = host.rt.ledger.records(book).find(r => r.dispatch === 'pending' && r.rpcId === ridA)
+  assert.ok(initialPending && Number.isInteger(initialPending.seq), 'original pending ledger row must exist while its append is in flight')
+  assert.equal(host.rt.ledger.isPersisted(book, initialPending), false, 'original pending row must be uncommitted while its append is held')
   releaseMaint.resolve()
   await maint
   await Promise.race([reachedA.promise, delay(5000).then(() => assert.fail('turn A not reached'))])
@@ -238,16 +259,47 @@ test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger append
 
   releaseAppendA.resolve()
   host.holdGate.resolve()
-  await settle(() => eioCount === 1 && !host.rt.roomActive(room.id), 6000, 'appendFile EIO and orphan recovery did not settle')
-  assert.equal(host.rt.ledger.records(book).some(r => r.dispatch === 'pending' && r.rpcId === ridA), false, 'rolled-back ledger row must not exist')
+  // Boundary 1: the replacement append has entered and is held, so the original failed write has
+  // already been rolled back (reconstruction only runs once no matching ledger record remains).
+  await withTimeout(reconstructEntered.promise, 6000, 'replacement pending ledger append for A did not start after EIO rollback')
+  assert.equal(eioCount, 1, 'original pending append must have failed exactly once')
+  assert.equal(
+    host.rt.ledger.records(book).some(r => r === initialPending || r.seq === initialPending.seq),
+    false,
+    'rolled-back original ledger row must not exist',
+  )
+  const pendingA = host.rt.ledger.records(book).filter(r => r.dispatch === 'pending' && r.rpcId === ridA)
+  assert.equal(pendingA.length, 1, 'exactly one replacement pending row for A may exist after rollback')
+  const replacement = pendingA[0]
+  assert.notEqual(replacement, initialPending)
+  assert.ok(replacement.seq > initialPending.seq, 'replacement row must carry a fresh seq')
+  assert.equal(host.rt.ledger.isPersisted(book, replacement), false, 'replacement must still be uncommitted while its append is held')
 
-  // Send B normally + retry A twice with same requestId: member must receive both A and B strictly once.
-  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: textB })).body, { ok: true, value: true })
+  // Submit B while A's replacement is still uncommitted: recovery must not lose either
+  // request when a new native handoff arrives during the retry. This also keeps the original
+  // overlap scenario, instead of requiring A to finish delivery before B is sent.
+  await settle(() => !host.rt.roomActive(room.id), 6000, 'opener round did not settle')
+  assert.deepEqual((await withTimeout(
+    host.postBot('send', { sessionId: room.id, requestId: ridB, text: textB }),
+    6000,
+    'B was not accepted while A reconstruction was pending',
+  )).body, { ok: true, value: true })
+  assert.equal(host.rt.ledger.isPersisted(book, replacement), false, 'A must still be uncommitted when B is accepted')
+  releaseReconstruct.resolve()
+  const proofOf = h => h.rt.ledger.records(book).filter(e => e.event === 'dispatched' && e.targetSeq === replacement.seq && e.botId === writer.id && e.proof === 'native' && h.rt.ledger.isPersisted(book, e))
   await agent.whenIdle()
   await settle(() => !host.rt.roomActive(room.id), 6000)
   assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridA, text: textA })).body, { ok: true, value: true })
   assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridA, text: textA })).body, { ok: true, value: true })
-  await delay(400)
+  await settle(
+    () => eioCount === 1
+      && host.rt.ledger.isPersisted(book, replacement)
+      && proofOf(host).length === 1
+      && !host.rt.ledger.records(book).some(r => r === initialPending || r.seq === initialPending.seq)
+      && host.rt.ledger.records(book).filter(r => r.dispatch === 'pending' && r.rpcId === ridA).length === 1,
+    6000,
+    'replacement A must commit and be delivered exactly once after overlapping B',
+  )
 
   const writerSid = host.rt.roomOf(room.id).sessions[writer.id]
   const liveWriter = host.root.get('agents')?.get(writerSid)
@@ -259,6 +311,12 @@ test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger append
   const memberDisk = await cold.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
   const received = memberDisk.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
   assert.deepEqual([allCopies(received, markerA), allCopies(received, markerB)], [1, 1], 'EIO rollback must never drop A or duplicate A/B')
+  assert.equal(proofOf(cold).length, 1, 'cold: durable native proof for the replacement A row must be exactly 1')
+  assert.deepEqual(
+    cold.rt.ledger.records(book).filter(r => r.dispatch === 'pending' && r.rpcId === ridA).map(r => r.seq),
+    [replacement.seq],
+    'cold: only the replacement pending row for A may exist on disk; the rolled-back original must not resurface',
+  )
   assert.equal((await cold.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === ridA).length, 1)
   assert.equal((await cold.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === ridB).length, 1)
 })

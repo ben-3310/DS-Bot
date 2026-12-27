@@ -314,5 +314,5 @@ Implemented in [`local-agents/index.js`](../ds-bot/src/host/local-agents/index.j
 - **Verification commands (inside `ds-bot/`, setting `DSH_HARNESS` when pointing at a DSH checkout):**
   1. `npm run build && node scripts/build-client.mjs --check`
   2. `npm test && npm run lint`
-  3. Smoke bench (`../deepseek-harness` or `DSH_HARNESS`): `CONTEXT_WINDOW=100000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096` then `dev/bench.sh smoke 3096 8796 stop`
+  3. Smoke bench (`../deepseek-harness` or `DSH_HARNESS`): `CONTEXT_WINDOW=130000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096` then `dev/bench.sh smoke 3096 8796 stop`
   4. Repo hygiene scan on clean export/dir: `node scripts/scan.mjs <dir>`

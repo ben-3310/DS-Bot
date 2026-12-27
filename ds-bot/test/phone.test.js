@@ -131,12 +131,33 @@ test('local agent quota is readable in a read-only computer window', async t => 
   const { ctx, rt, call } = open(home)
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   rt.readOnly = () => 'The team is open elsewhere'
+  // This test is about the read-only gate, not about this machine's CLIs: a real
+  // `local-claude-code` refresh would probe whatever Claude CLI account the host has
+  // installed. Swap the late-bound local-agents endpoint for a deterministic fake so
+  // the answer never depends on (or reads) host credentials.
+  const forwarded = []
+  const quotaView = { status: 'unsupported', unsupportedReason: 'unavailable' }
+  rt.localAgentsEndpoint = async (endpoint, body) => {
+    forwarded.push([endpoint, body])
+    if (endpoint === 'local-agent-quota') return quotaView
+    if (endpoint === 'local-agent-quotas') return { quotas: { 'local-claude-code': quotaView } }
+    throw new Error(`unexpected local-agents endpoint ${endpoint}`)
+  }
   const quota = await call('local-agent-quota', { route: 'local-claude-code', refresh: true })
   assert.equal(quota.ok, true)
-  assert.equal(quota.value.status, 'unsupported')
+  assert.deepEqual(quota.value, quotaView)
   const quotas = await call('local-agent-quotas', { cachedOnly: true })
   assert.equal(quotas.ok, true)
-  assert.equal(typeof quotas.value.quotas, 'object')
+  assert.deepEqual(quotas.value, { quotas: { 'local-claude-code': quotaView } })
+  assert.deepEqual(forwarded, [
+    ['local-agent-quota', { route: 'local-claude-code', refresh: true }],
+    ['local-agent-quotas', { cachedOnly: true }],
+  ])
+  // The gate is live: a local-agents write in the same window is refused before dispatch.
+  const write = await call('local-agent-add', { name: 'probe', command: 'true' })
+  assert.equal(write.ok, false)
+  assert.equal(write.error.code, 'bot/read-only')
+  assert.equal(forwarded.length, 2)
 })
 
 test('a browser pairs with its own code and is listed by authenticated kind', async (t) => {
