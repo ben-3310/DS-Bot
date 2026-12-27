@@ -326,6 +326,10 @@ test('PR #3128 R16 P1-2: failed pre-relay turn followed by pending ledger append
 const runSolitaryEio = async (t, { failWriteFirst, takeColdCut = false, releaseOpenerAfterReconstruct = false }) => {
   const copiesOf = (text, needle) => String(text).split(needle).length - 1
   const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
+  // Test after-hooks run in registration order. Release gates before host disposal,
+  // including when an assertion fails while a maintenance or append gate is held.
+  let releaseTestHooks = () => {}
+  t.after(() => releaseTestHooks())
 
   const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
   const book = `group-${room.id}`
@@ -381,14 +385,14 @@ const runSolitaryEio = async (t, { failWriteFirst, takeColdCut = false, releaseO
     enteredMaint.resolve()
     return releaseMaint.promise
   })
-  t.after(() => {
+  releaseTestHooks = () => {
     realAppendFile.restore()
     offStream()
     releaseMaint.resolve()
     failA.resolve()
     releaseAppend.resolve()
     host.holdGate.resolve()
-  })
+  }
 
   await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
   assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
@@ -497,7 +501,7 @@ const runSolitaryEio = async (t, { failWriteFirst, takeColdCut = false, releaseO
 
 // A shared parent retained all four hosts and hooks until the end and applied one
 // 40s watchdog to their combined disk work. Run the cases sequentially with separate
-// teardown and 40s watchdogs; their assertions and 6s phase limits stay unchanged.
+// teardown and 40s watchdogs; their assertions and phase limits stay unchanged.
 for (const [label, scenario] of [
   ['EIO after turn exit', { failWriteFirst: false }],
   ['EIO after turn exit, opener held until reconstruction starts', { failWriteFirst: false, releaseOpenerAfterReconstruct: true }],
