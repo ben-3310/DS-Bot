@@ -2388,13 +2388,6 @@ test('a group run relayed through run_code\'s programmatic dispatch is not faile
   })
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
   const getRun = runId => fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(res => res.json())
-  const until = async (check) => {
-    for (let i = 0; i < 100; i += 1) {
-      if (await check()) return
-      await delay(15)
-    }
-    throw new Error('the condition did not hold in time')
-  }
 
   const firstRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
     method: 'POST', headers, body: JSON.stringify({ text: 'Relayed through run_code', wait: 0 }),
@@ -2410,11 +2403,19 @@ test('a group run relayed through run_code\'s programmatic dispatch is not faile
   assert.notEqual(mid.status, 'failed', JSON.stringify(mid))
   assert.ok(mid.status === 'running' || mid.status === 'completed', JSON.stringify(mid))
 
-  // Member work finishes the round and the Run settles normally with its replies.
-  await until(async () => {
-    const run = await getRun(first.runId)
-    return run.status === 'completed' || run.status === 'failed' || run.status === 'stopped'
+  // Member work finishes the round and the Run settles normally with its replies. The
+  // Run's own event stream is the completion signal: the server writes the terminal
+  // `run.completed` / `run.failed` / `run.stopped` frame and then ends the stream, so
+  // reading it to the end waits exactly until the Run settles. Re-polling
+  // GET /v1/runs instead sent up to 100 authenticated, audited requests whose
+  // per-request work shares the event loop and disk with the round's durable writes.
+  const runEvents = await fetch(`${view.baseUrl}/v1/runs/${first.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: t.signal,
   })
+  assert.equal(runEvents.status, 200)
+  const eventStream = await runEvents.text()
+  assert.match(eventStream, /event: run\.(completed|failed|stopped)/, eventStream)
   const settled = await getRun(first.runId)
   assert.equal(settled.status, 'completed', JSON.stringify(settled))
   assert.ok(settled.output.text.length > 0, 'the round\'s replies are the Run\'s output')
