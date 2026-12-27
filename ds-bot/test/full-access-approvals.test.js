@@ -20,27 +20,152 @@ import { ScriptRunManager } from '../src/host/code-mode/manager.js'
 import { adapters } from '../src/host/im/platforms/index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
-// Timing knobs for the Code Mode foreground-timer pause tests. The dispatch
-// chain inside run_code — worker hand-off, nested tool dispatch, pipeline
-// prepare, approval plumbing — crosses several event-loop turns before a
-// script ever reaches its approval request, and that pre-approval latency
-// legitimately counts as active foreground time. On loaded Windows CI
-// runners a single loop turn can cost tens of milliseconds, so the 80ms
-// window that is generous on a fast machine is already exhausted before the
-// pause can engage. Congested non-Windows CI runners (observed on
-// ubuntu-latest Node 22, where cm-direct-1 still flaked with the same
-// signature at scale 1) sit between the two, so CI gets a gentler scale
-// while local development keeps the fast timings. The window, the holds,
-// and the settle margins scale together so every ratio the contracts
-// depend on stays identical.
-const CM_TIMING_SCALE = process.platform === 'win32' ? 10 : process.env.CI ? 4 : 1
-const cmTiming = {
-  foregroundWaitMs: 80 * CM_TIMING_SCALE,
-  slowToolMs: 180 * CM_TIMING_SCALE,
-  approvalHoldMs: 200 * CM_TIMING_SCALE,
-  settleMs: 140 * CM_TIMING_SCALE,
-  overlapFirstMs: 50 * CM_TIMING_SCALE,
-  overlapSecondMs: 230 * CM_TIMING_SCALE,
+// The Code Mode pause tests drive the foreground window themselves instead of racing the wall
+// clock. With a real 80ms window, the time from run_code start to the approval request (worker
+// hand-off, nested dispatch, pipeline prepare, approval plumbing) counted as active time, so an
+// event-loop stall on a loaded machine used the whole window before the pause could engage.
+//
+// The real ScriptRunManager and CodeModeExecutor still run unchanged. Only the manager's own
+// window timer is swapped: it is armed synchronously at the end of startRun and on resume, and
+// cleared synchronously on pause, so the swap covers exactly those manager-only stretches. The
+// test then lets the window run out with `elapseWindow()`; only scripts still counting it (not
+// paused) background. The real window is an hour so wall time can never use it up.
+const FOREGROUND_WINDOW_MS = 60 * 60 * 1000
+
+class ControlledWindowManager extends ScriptRunManager {
+  windowTimers = new Set()
+  pauseCounts = new Map()
+
+  constructor() {
+    super({ foregroundWaitMs: FOREGROUND_WINDOW_MS })
+  }
+
+  // Routes setTimeout/clearTimeout to test-owned window handles until the returned undo runs.
+  #useWindowClock(toolCallId) {
+    const prevSetTimeout = globalThis.setTimeout
+    const prevClearTimeout = globalThis.clearTimeout
+    globalThis.setTimeout = (callback) => {
+      const handle = { toolCallId, callback, unref: () => handle, ref: () => handle, hasRef: () => false }
+      this.windowTimers.add(handle)
+      return handle
+    }
+    globalThis.clearTimeout = (handle) => {
+      if (!this.windowTimers.delete(handle)) prevClearTimeout(handle)
+    }
+    return () => {
+      globalThis.setTimeout = prevSetTimeout
+      globalThis.clearTimeout = prevClearTimeout
+    }
+  }
+
+  startRun(options) {
+    assert.notEqual(options.signal?.aborted, true, 'the controlled-window fixture requires an active caller signal')
+    const { toolCallId, executeFn } = options
+    let inStartRun = true
+    let undo = () => {}
+    const wrapped = (args) => {
+      // Fail before replacing globals if the manager ever defers executeFn to a later turn.
+      assert.equal(inStartRun, true, 'the controlled-window fixture requires synchronous executeFn startup')
+      const execution = executeFn({
+        ...args,
+        pauseTimer: () => {
+          this.pauseCounts.set(toolCallId, (this.pauseCounts.get(toolCallId) ?? 0) + 1)
+          const restore = this.#useWindowClock(toolCallId)
+          try { args.pauseTimer() } finally { restore() }
+        },
+        resumeTimer: () => {
+          const restore = this.#useWindowClock(toolCallId)
+          try { args.resumeTimer() } finally { restore() }
+        },
+      })
+      // From here until super.startRun returns, only the manager's synchronous foreground-wait
+      // setup runs, which arms this run's window timer.
+      undo = this.#useWindowClock(toolCallId)
+      return execution
+    }
+    try {
+      return super.startRun({ ...options, executeFn: wrapped })
+    } finally {
+      inStartRun = false
+      undo()
+    }
+  }
+
+  runOf(toolCallId) {
+    return [...this.runs.values()].find(run => run.toolCallId === toolCallId)
+  }
+
+  pauseCount(toolCallId) {
+    return this.pauseCounts.get(toolCallId) ?? 0
+  }
+
+  armedWindows(toolCallId) {
+    let count = 0
+    for (const handle of this.windowTimers) {
+      if (handle.toolCallId === toolCallId && this.runOf(toolCallId)?.status === 'running') count += 1
+    }
+    return count
+  }
+
+  // The foreground window runs out for every script still counting it. Returns whose expired.
+  elapseWindow() {
+    const expired = []
+    for (const handle of [...this.windowTimers]) {
+      this.windowTimers.delete(handle)
+      if (this.runOf(handle.toolCallId)?.status !== 'running') continue
+      expired.push(handle.toolCallId)
+      handle.callback()
+    }
+    return expired
+  }
+
+  finished(toolCallId) {
+    return this.runOf(toolCallId)?.donePromise ?? Promise.resolve()
+  }
+}
+
+// Holds a tool call open until the test releases it; `entered` resolves once the call is inside.
+function createHold() {
+  let release
+  let markEntered
+  const released = new Promise(resolve => { release = resolve })
+  const entered = new Promise(resolve => { markEntered = resolve })
+  return {
+    entered,
+    release: () => release(),
+    async enter() {
+      markEntered()
+      await released
+    },
+  }
+}
+
+// Resolves with the next `count` approval cards opened. A direct-local wait pauses its script
+// synchronously right before its card opens, so the pause is in effect once this resolves.
+function nextApprovalCards(rt, count = 1) {
+  return new Promise(resolve => {
+    const cards = []
+    const off = rt.onApproval((kind, entry) => {
+      if (kind !== 'open') return
+      cards.push(entry)
+      if (cards.length === count) {
+        off()
+        resolve(cards)
+      }
+    })
+  })
+}
+
+// Resolves once the direct-local wait for approval `id` has resumed (listeners run in order,
+// so Code Mode's own listener has already handled it).
+function localWaitResumed(ctx, id) {
+  let off
+  const resumed = new Promise(resolve => {
+    off = ctx.on('ds-bot/local-approval-wait', (event) => {
+      if (event?.action === 'resume' && event.id === id) resolve()
+    })
+  })
+  return resumed.finally(() => off())
 }
 
 async function createRealPermissionStack(t, { defaultPreset = 'workspace-write', approvalPolicy = 'ask' } = {}) {
@@ -2186,15 +2311,17 @@ test('Code Mode foreground timer pauses while waiting on a directLocal approval 
   assert.equal(rt.isFullAccessSession(agent), true)
 
   // Register two tools callable from Code Mode:
-  // 1) `slow_no_approval`: sleeps 180ms without approval (must trip the 80ms foreground timeout).
+  // 1) `slow_no_approval`: stays in flight without approval until the test releases it, so the
+  //    foreground window runs out while it is still running.
   // 2) `plugin_manager`: triggers a real `directLocal` approval under Full access.
+  const slowHold = createHold()
   const disposeSlow = ctx.tools.register(defineTool({
     name: 'slow_no_approval',
-    description: 'Sleeps without approval to verify foreground timer works',
+    description: 'Stays in flight without approval to verify foreground timer works',
     parameters: {},
     output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
     async execute() {
-      await delay(cmTiming.slowToolMs)
+      await slowHold.enter()
       return 'slow-finished'
     },
   }))
@@ -2225,7 +2352,7 @@ test('Code Mode foreground timer pauses while waiting on a directLocal approval 
     },
     dispose() {},
   }
-  const manager = new ScriptRunManager({ foregroundWaitMs: cmTiming.foregroundWaitMs })
+  const manager = new ControlledWindowManager()
   let agentScope
   let executor
   const cmFiber = ctx.plugin({
@@ -2244,6 +2371,7 @@ test('Code Mode foreground timer pauses while waiting on a directLocal approval 
   await cmFiber
 
   t.after(async () => {
+    slowHold.release()
     executor?.dispose()
     manager.disposeAll()
     disposeGate()
@@ -2263,24 +2391,27 @@ test('Code Mode foreground timer pauses while waiting on a directLocal approval 
   })
   const textOf = res => res.results[0].result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
 
-  // 1. Control: without any approval pause, a slow call exceeds foregroundWaitMs and backgrounds.
-  const controlText = textOf(await runCode('return await tools.slow_no_approval({})', 'cm-control-1'))
-  assert.match(controlText, /\[Script running \(cm-control-1\)/, 'control run without approval must hit 80ms foreground timeout')
-  await delay(cmTiming.settleMs)
+  // 1. Control: without any approval pause, a call still in flight when the foreground window runs out backgrounds.
+  const controlPending = runCode('return await tools.slow_no_approval({})', 'cm-control-1')
+  await slowHold.entered
+  assert.equal(manager.pauseCount('cm-control-1'), 0)
+  assert.deepEqual(manager.elapseWindow(), ['cm-control-1'], 'control run without approval must still be counting its foreground window')
+  const controlText = textOf(await controlPending)
+  assert.match(controlText, /\[Script running \(cm-control-1\)/, 'control run without approval must hit the foreground timeout')
+  slowHold.release()
+  await manager.finished('cm-control-1')
 
-  // 2. A directLocal approval held open well past foregroundWaitMs MUST pause
+  // 2. A directLocal approval held open past the foreground window MUST pause
   //    Code Mode's foreground timer and complete INLINE once answered, without entering DSH waterfall.
   dshWaterfallHits = 0
-  let openedCard = null
-  const offApproval = rt.onApproval((kind, entry) => {
-    if (kind !== 'open' || openedCard !== null) return
-    openedCard = entry
-    setTimeout(() => {
-      rt.answerApproval(entry.id, 'allow')
-    }, cmTiming.approvalHoldMs)
-  })
-  const directRes = await runCode('return await tools.direct_local_gate({ action: "install" })', 'cm-direct-1')
-  offApproval()
+  const directCards = nextApprovalCards(rt)
+  const directPending = runCode('return await tools.direct_local_gate({ action: "install" })', 'cm-direct-1')
+  const [openedCard] = await directCards
+  assert.ok(manager.pauseCount('cm-direct-1') > 0, 'opening the directLocal card must pause the initiating run')
+  assert.equal(manager.armedWindows('cm-direct-1'), 0, 'paused run must not keep its foreground window armed')
+  assert.deepEqual(manager.elapseWindow(), [], 'the foreground window running out while the card is open must not background the run')
+  rt.answerApproval(openedCard.id, 'allow')
+  const directRes = await directPending
 
   const directText = textOf(directRes)
   assert.ok(openedCard, 'directLocal approval card must open')
@@ -2560,13 +2691,17 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
   assert.equal(rt.isFullAccessSession(agent), true)
   assert.equal(rt.isFullAccessSession(subAgent), true)
 
+  // Each phase installs a fresh hold before starting its one slow script.
+  let slowHold = createHold()
+  // Set by phase 5 before it starts `throw_while_waiting`.
+  let danglingCardOpened = Promise.resolve()
   const disposeSlow = ctx.tools.register(defineTool({
     name: 'slow_no_approval',
-    description: 'Sleeps without approval',
+    description: 'Stays in flight without approval until released',
     parameters: {},
     output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
     async execute() {
-      await delay(cmTiming.slowToolMs)
+      await slowHold.enter()
       return 'slow-finished'
     },
   }))
@@ -2604,11 +2739,12 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
     parameters: {},
     output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
     async execute(_args, exec) {
-      void rt.requestActionApproval(
+      const request = rt.requestActionApproval(
         { agent: exec.agent, toolName: 'plugin_manager', callId: exec.callId, reason: 'Dangling gate' },
         { kind: 'plugin', persistent: true, action: 'install', target: 'dangling' },
       ).catch(() => {})
-      await delay(5)
+      // Crash only once the card is open (or the request settled without one), never on a timer.
+      await Promise.race([danglingCardOpened, request])
       throw new Error('nested tool crashed mid-approval')
     },
   }))
@@ -2640,7 +2776,7 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
     dispose() {},
   }
 
-  const manager = new ScriptRunManager({ foregroundWaitMs: cmTiming.foregroundWaitMs })
+  const manager = new ControlledWindowManager()
   let agentScope
   let executor
   const cmFiber = ctx.plugin({
@@ -2659,6 +2795,7 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
   await cmFiber
 
   t.after(async () => {
+    slowHold.release()
     executor?.dispose()
     manager.disposeAll()
     disposeThrowGate()
@@ -2680,87 +2817,100 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
   })
   const textOf = res => res.results[0].result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
 
-  // 1. Concurrent scripts in the SAME session: `cm-direct` waits 200ms on directLocal approval
-  //    while sibling `cm-sibling` runs `slow_no_approval` (180ms).
-  //    `cm-direct` MUST pause and finish inline; `cm-sibling` MUST NOT be paused and MUST hit 80ms timeout!
-  const off1 = rt.onApproval((kind, entry) => {
-    if (kind !== 'open') return
-    setTimeout(() => rt.answerApproval(entry.id, 'allow'), cmTiming.approvalHoldMs)
-  })
-  const [directConcurrentRes, siblingConcurrentRes] = await Promise.all([
-    runCode('return await tools.direct_local_gate({ label: "single" })', 'cm-direct-conc'),
-    runCode('return await tools.slow_no_approval({})', 'cm-sibling-conc'),
-  ])
-  off1()
+  // 1. Concurrent scripts in the SAME session: `cm-direct` waits on a directLocal approval while
+  //    sibling `cm-sibling` has `slow_no_approval` in flight, and the foreground window runs out.
+  //    `cm-direct` MUST pause and finish inline; `cm-sibling` MUST NOT be paused and MUST background.
+  const directConcCards = nextApprovalCards(rt)
+  const directConcurrentPending = runCode('return await tools.direct_local_gate({ label: "single" })', 'cm-direct-conc')
+  const siblingConcurrentPending = runCode('return await tools.slow_no_approval({})', 'cm-sibling-conc')
+  const [[directConcCard]] = await Promise.all([directConcCards, slowHold.entered])
+  assert.ok(manager.pauseCount('cm-direct-conc') > 0, 'initiating run_code must be paused while its card is open')
+  assert.equal(manager.pauseCount('cm-sibling-conc'), 0, 'unrelated concurrent script must not be paused')
+  assert.deepEqual(manager.elapseWindow(), ['cm-sibling-conc'], 'only the unpaused sibling may run out of foreground window')
+  assert.match(textOf(await siblingConcurrentPending), /\[Script running \(cm-sibling-conc\)/, 'unrelated concurrent script in same session must NOT be paused')
+  rt.answerApproval(directConcCard.id, 'allow')
+  const directConcurrentRes = await directConcurrentPending
   assert.doesNotMatch(textOf(directConcurrentRes), /\[Script running/, 'initiating run_code must stay paused and finish inline')
   assert.match(textOf(directConcurrentRes), /gate:single:allowed-once/)
-  assert.match(textOf(siblingConcurrentRes), /\[Script running \(cm-sibling-conc\)/, 'unrelated concurrent script in same session must NOT be paused')
-  await delay(cmTiming.settleMs)
+  slowHold.release()
+  await manager.finished('cm-sibling-conc')
 
   // 2. Top-level directLocal approval outside run_code in the same session must NOT pause an unrelated run_code.
-  let topLevelCard = null
-  const off2 = rt.onApproval((kind, entry) => {
-    if (kind !== 'open') return
-    topLevelCard = entry
-  })
+  slowHold = createHold()
+  const unrelatedPending = runCode('return await tools.slow_no_approval({})', 'cm-unrelated-top')
+  await slowHold.entered
+  const topLevelCards = nextApprovalCards(rt)
   const topLevelPending = rt.requestActionApproval(
     { agent, toolName: 'plugin_manager', callId: 'top-level-1', reason: 'Top-level plugin install' },
     { kind: 'plugin', persistent: true, action: 'install', target: 'top-level' },
   )
-  const unrelatedRes = await runCode('return await tools.slow_no_approval({})', 'cm-unrelated-top')
+  const [topLevelCard] = await topLevelCards
   assert.ok(topLevelCard)
-  assert.match(textOf(unrelatedRes), /\[Script running \(cm-unrelated-top\)/, 'top-level approval outside run_code must not pause running script')
+  assert.equal(manager.pauseCount('cm-unrelated-top'), 0, 'top-level approval outside run_code must not pause running script')
+  assert.deepEqual(manager.elapseWindow(), ['cm-unrelated-top'])
+  assert.match(textOf(await unrelatedPending), /\[Script running \(cm-unrelated-top\)/, 'top-level approval outside run_code must not pause running script')
   rt.answerApproval(topLevelCard.id, 'reject')
   assert.equal(await topLevelPending, 'rejected')
-  off2()
-  await delay(cmTiming.settleMs)
+  slowHold.release()
+  await manager.finished('cm-unrelated-top')
 
   // 2b. Top-level normal DSH `approval/request` arriving AFTER an unrelated `run_code` is already running
   //     in the same session must NOT pause that running script's foreground timer.
+  slowHold = createHold()
   let resolveTopDsh
+  let markTopDshReached
+  const topDshReached = new Promise(resolve => { markTopDshReached = resolve })
   const unrelatedDshPromise = runCode('return await tools.slow_no_approval({})', 'cm-unrelated-dsh')
-  await delay(20)
+  await slowHold.entered
   const topDshPending = ctx.waterfall('approval/request', {
     agent,
     toolName: 'bash',
     callId: 'top-dsh-1',
     reason: 'Top-level DSH bash approval',
-  }, () => new Promise(resolve => { resolveTopDsh = resolve }))
+  }, () => new Promise(resolve => {
+    resolveTopDsh = resolve
+    markTopDshReached()
+  }))
+  // Either way the request has passed every listener ahead of the fallback, Code Mode's included.
+  await Promise.race([topDshReached, topDshPending])
+  assert.equal(manager.pauseCount('cm-unrelated-dsh'), 0, 'top-level DSH approval/request must not pause unrelated running script')
+  assert.deepEqual(manager.elapseWindow(), ['cm-unrelated-dsh'])
   const unrelatedDshRes = await unrelatedDshPromise
   assert.match(textOf(unrelatedDshRes), /\[Script running \(cm-unrelated-dsh\)/, 'top-level DSH approval/request arriving while script runs must not pause unrelated running script')
   resolveTopDsh?.('rejected')
   await topDshPending
-  await delay(cmTiming.settleMs)
+  slowHold.release()
+  await manager.finished('cm-unrelated-dsh')
 
   // 3. Subagent lineage: nested subagent directLocal approval pauses ONLY its parent run_code, NOT sibling run_code.
-  const off3 = rt.onApproval((kind, entry) => {
-    if (kind !== 'open') return
-    setTimeout(() => rt.answerApproval(entry.id, 'allow'), cmTiming.approvalHoldMs)
-  })
-  const [subParentRes, subSiblingRes] = await Promise.all([
-    runCode('return await tools.subagent_direct_gate({})', 'cm-sub-parent'),
-    runCode('return await tools.slow_no_approval({})', 'cm-sub-sibling'),
-  ])
-  off3()
+  slowHold = createHold()
+  const subCards = nextApprovalCards(rt)
+  const subParentPending = runCode('return await tools.subagent_direct_gate({})', 'cm-sub-parent')
+  const subSiblingPending = runCode('return await tools.slow_no_approval({})', 'cm-sub-sibling')
+  const [[subCard]] = await Promise.all([subCards, slowHold.entered])
+  assert.ok(manager.pauseCount('cm-sub-parent') > 0, 'parent run_code must pause for its subagent directLocal approval')
+  assert.equal(manager.pauseCount('cm-sub-sibling'), 0, 'sibling run_code must NOT be paused by another run subagent approval')
+  assert.deepEqual(manager.elapseWindow(), ['cm-sub-sibling'])
+  assert.match(textOf(await subSiblingPending), /\[Script running \(cm-sub-sibling\)/, 'sibling run_code must NOT be paused by another run subagent approval')
+  rt.answerApproval(subCard.id, 'allow')
+  const subParentRes = await subParentPending
   assert.doesNotMatch(textOf(subParentRes), /\[Script running/, 'parent run_code must pause for its subagent directLocal approval')
   assert.match(textOf(subParentRes), /subagent-gate:allowed-once/)
-  assert.match(textOf(subSiblingRes), /\[Script running \(cm-sub-sibling\)/, 'sibling run_code must NOT be paused by another run subagent approval')
-  await delay(cmTiming.settleMs)
+  slowHold.release()
+  await manager.finished('cm-sub-sibling')
 
   // 4. Overlapping multi-card approvals inside one run_code: settling card 1 early must keep timer paused until card 2 settles.
-  const openedCards = []
-  const off4 = rt.onApproval((kind, entry) => {
-    if (kind !== 'open') return
-    openedCards.push(entry)
-    if (openedCards.length === 1) {
-      setTimeout(() => rt.answerApproval(entry.id, 'allow'), cmTiming.overlapFirstMs)
-    } else if (openedCards.length === 2) {
-      // Settles well after card 1 — long past the foreground window measured from that first settle.
-      setTimeout(() => rt.answerApproval(entry.id, 'allow'), cmTiming.overlapSecondMs)
-    }
-  })
-  const overlapRes = await runCode('/* overlapping_gates */ return await tools.direct_local_gate({})', 'cm-overlap')
-  off4()
+  const overlapCards = nextApprovalCards(rt, 2)
+  const overlapPending = runCode('/* overlapping_gates */ return await tools.direct_local_gate({})', 'cm-overlap')
+  const openedCards = await overlapCards
+  const firstResumed = localWaitResumed(ctx, openedCards[0].id)
+  rt.answerApproval(openedCards[0].id, 'allow')
+  await firstResumed
+  assert.equal(manager.armedWindows('cm-overlap'), 0, 'settling card 1 must not re-arm the window while card 2 is open')
+  // The window runs out after card 1 settled but while card 2 is still open.
+  assert.deepEqual(manager.elapseWindow(), [], 'timer must stay paused while any overlapping directLocal card remains open')
+  rt.answerApproval(openedCards[1].id, 'allow')
+  const overlapRes = await overlapPending
   assert.equal(openedCards.length, 2)
   assert.doesNotMatch(textOf(overlapRes), /\[Script running/, 'timer must stay paused while any overlapping directLocal card remains open')
   assert.match(textOf(overlapRes), /gate:first:allowed-once\|gate:second:allowed-once/)
@@ -2768,8 +2918,12 @@ test('Code Mode narrows directLocal approval pause to the initiating run and sub
 
   // 5. Exception cleanup: if a nested tool crashes while a directLocal card is still open, hook/wait tracking cleans up.
   let danglingCard = null
+  let markDanglingOpened
+  danglingCardOpened = new Promise(resolve => { markDanglingOpened = resolve })
   const off5 = rt.onApproval((kind, entry) => {
-    if (kind === 'open') danglingCard = entry
+    if (kind !== 'open') return
+    danglingCard = entry
+    markDanglingOpened()
   })
   const crashRes = await runCode('return await tools.throw_while_waiting({})', 'cm-crash-cleanup')
   off5()
