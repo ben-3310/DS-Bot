@@ -5,6 +5,12 @@ import { afterEach, test } from 'node:test'
 import { install } from '../src/host/dsh-update.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+// The public repo is whatever this package declares, so forks ask their own
+// releases. Parsed here independently of the module under test, and strictly:
+// metadata that is not a plain GitHub repository fails loudly instead of
+// silently matching whatever the module derives.
+const DECLARED_REPO = /^git\+https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\.git$/.exec(PKG.repository?.url ?? '')?.[1]
+assert.ok(DECLARED_REPO, `package.json repository.url must name a GitHub repo, got ${JSON.stringify(PKG.repository)}`)
 const flush = async () => { for (let index = 0; index < 8; index += 1) await Promise.resolve() }
 const realFetch = globalThis.fetch
 afterEach(() => { globalThis.fetch = realFetch })
@@ -51,8 +57,8 @@ function fakeChild(code) {
 
 const registryLatest = dsBot => ({ [`https://registry.npmjs.org/${PKG.name}/latest`]: { version: PKG.version, dsBot } })
 const githubLatest = (tag, manifest) => ({
-  'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest': { tag_name: tag },
-  [`https://raw.githubusercontent.com/Fei-Craft/DS-Bot/${tag}/ds-bot/package.json`]: manifest,
+  [`https://api.github.com/repos/${DECLARED_REPO}/releases/latest`]: { tag_name: tag },
+  [`https://raw.githubusercontent.com/${DECLARED_REPO}/${tag}/ds-bot/package.json`]: manifest,
 })
 
 test('the newest released bot declares the verified DSH, offered to an older npm install', async () => {
@@ -106,8 +112,8 @@ test('a git or local install asks the public repo\'s latest release for its decl
     const view = await rt.dshUpdateCheck()
     assert.equal(view.verified, '8.8.8')
     assert.deepEqual(fetched, [
-      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
-      'https://raw.githubusercontent.com/Fei-Craft/DS-Bot/v9.0.0/ds-bot/package.json',
+      `https://api.github.com/repos/${DECLARED_REPO}/releases/latest`,
+      `https://raw.githubusercontent.com/${DECLARED_REPO}/v9.0.0/ds-bot/package.json`,
     ])
   }
 })

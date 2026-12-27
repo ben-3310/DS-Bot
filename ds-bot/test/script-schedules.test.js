@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -1123,16 +1123,33 @@ test('script-schedules mutateStore aborts Windows busy retry cleanly and removes
   // 1. Simulate Windows EBUSY during renameSync (teamWriteLease sync path) and abort signal mid-retry.
   const syncAbort = new AbortController()
   const syncAttempts = busyRename(t, home, Infinity, Object.assign(new Error('EBUSY simulated sync'), { code: 'EBUSY' }))
-  const syncEdit = tool.execute({
-    action: 'edit',
-    id: seeded.id,
-    prompt: 'Must not commit on Windows sync retry abort',
-  }, { agent, signal: syncAbort.signal })
-  setTimeout(() => syncAbort.abort(), 15)
-  await assert.rejects(
-    syncEdit,
-    err => err?.code === 'bot/refused' && /cancelled/i.test(err.message),
-  )
+  // Abort from inside the first refused rename instead of on a wall-clock timer: a fixed timer
+  // can fire before the edit ever reaches rename on a loaded machine. The microtask runs right
+  // after replaceFile catches EBUSY and starts its first retry wait, so it lands mid-retry.
+  const busyRenameSync = fs.renameSync
+  const storePath = join(home, SCRIPT_SCHEDULES_FILE)
+  fs.renameSync = (from, to) => {
+    try {
+      return busyRenameSync(from, to)
+    } finally {
+      if (to === storePath) queueMicrotask(() => syncAbort.abort())
+    }
+  }
+  syncBuiltinESMExports()
+  try {
+    await assert.rejects(
+      tool.execute({
+        action: 'edit',
+        id: seeded.id,
+        prompt: 'Must not commit on Windows sync retry abort',
+      }, { agent, signal: syncAbort.signal }),
+      err => err?.code === 'bot/refused' && /cancelled/i.test(err.message),
+    )
+  } finally {
+    fs.renameSync = busyRenameSync
+    syncBuiltinESMExports()
+  }
+  assert.equal(syncAbort.signal.aborted, true, 'the abort must come from the refused rename')
   assert.equal(syncAttempts(), 1, 'aborted Windows sync retry must not re-attempt rename')
   assert.deepEqual(listTmpFiles(), [], 'aborted Windows sync retry must unlink temp file')
   const afterSyncAbort = JSON.parse(readFileSync(join(home, SCRIPT_SCHEDULES_FILE), 'utf8'))

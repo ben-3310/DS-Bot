@@ -19,6 +19,15 @@ const waitFor = async (predicate, { timeoutMs = 2000, stepMs = 5 } = {}) => {
   return predicate()
 }
 
+// Revision of a committed tail file. Tail writes land by rename, so a read never sees half a file.
+const tailFileRevision = (path) => {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')).revision
+  } catch {
+    return undefined
+  }
+}
+
 const userEvent = (seq, text, time = seq * 1000, turn = 1) => ({
   type: 'user/message',
   seq,
@@ -481,6 +490,12 @@ test('write lease loss blocks tail commit and deletion, and revision mismatch or
   const refreshed = await waitFor(() => (host3.rt.chatTail('s1')?.preview === 'Version 2 from other host' ? host3.rt.chatTail('s1') : undefined))
   assert.equal(refreshed.lastAt, 3000)
   assert.equal(host3.pageCalls, 1)
+  // host3 stays alive for the adopt check below and still holds the (shared, test-only) lease. Its
+  // refresh updates memory first and commits rev-2 to disk later (stat, dir open, temp, rename), so
+  // wait for that commit before another writer touches b1.json; otherwise it can land on top of
+  // hostTrunc's rev-trunc file. In production two hosts never hold the write lease at once.
+  assert.ok(await waitFor(() => tailFileRevision(tailPath) === 'rev-2'), 'host3 must commit its rev-2 refresh before the next writer starts')
+  assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), { session: 's1', ...refreshed, revision: 'rev-2' })
 
   // Revision drift to an EARLIER truncated log must replace the stale higher timestamp/turn, not keep it.
   writeFileSync(tailPath, JSON.stringify({ session: 's1', lastAt: 9000, preview: 'Removed message', lastBotAt: 9000, latestTurn: 12, revision: 'rev-old' }), 'utf8')
@@ -490,7 +505,7 @@ test('write lease loss blocks tail commit and deletion, and revision mismatch or
   assert.equal(hostTrunc.rt.chatTail('s1')?.preview, 'Removed message')
   const replaced = await waitFor(() => (hostTrunc.rt.chatTail('s1')?.preview === 'Truncated earlier message' ? hostTrunc.rt.chatTail('s1') : undefined))
   assert.deepEqual(replaced, { lastAt: 1500, preview: 'Truncated earlier message', lastBotAt: 1500, latestTurn: 2 })
-  await waitFor(() => JSON.parse(readFileSync(tailPath, 'utf8')).revision === 'rev-trunc')
+  assert.ok(await waitFor(() => tailFileRevision(tailPath) === 'rev-trunc'), 'hostTrunc must commit its rev-trunc rebuild')
   assert.deepEqual(JSON.parse(readFileSync(tailPath, 'utf8')), {
     session: 's1',
     lastAt: 1500,

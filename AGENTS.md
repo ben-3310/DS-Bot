@@ -43,7 +43,7 @@ npm test                                      # unit tests + bundle checks (npm 
 node scripts/build-client.mjs --check && node scripts/build-link.mjs --check
 npm run lint                                  # oxlint
 npm run test:browser                          # Chromium tests (once: npx playwright-core install --only-shell chromium)
-CONTEXT_WINDOW=100000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096
+CONTEXT_WINDOW=130000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096
 dev/bench.sh smoke 3096 8796 stop             # always stop benches you start
 
 # Other packages (run inside each dir)

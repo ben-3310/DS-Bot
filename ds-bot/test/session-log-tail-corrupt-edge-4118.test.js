@@ -397,17 +397,31 @@ test('a corrupt middle frame header followed by readable zstd event frames stays
 test('non-Zstandard decompress exceptions are never reclassified as a corrupt tail', async () => {
   const { isZstdDecompressError } = await import('../src/host/session-log-repair.js')
   assert.equal(typeof isZstdDecompressError, 'function', 'the decompress error predicate must be exported for boundary tests')
-  const truncated = zstdFrame('{"type":"session"}\n').subarray(0, 6)
+  const sessionLine = '{"type":"session"}\n'
+  const whole = zstdFrame(sessionLine)
+  const truncated = whole.subarray(0, 6)
+  // Whether zlib.zstdDecompressSync throws on a truncated frame or quietly returns the
+  // partial output differs between Node releases (even within one major), which is why
+  // session-log-repair.js checks RFC 8878 frame bounds itself. Prove that structural
+  // check rejects this exact truncation on every runtime...
+  assert.throws(() => decompressZstdFrames(truncated), /Truncated Zstandard/)
   let truncationError
-  try { zstdDecompressSync(truncated) } catch (error) { truncationError = error }
-  // Node 22's zlib.zstdDecompressSync does not reject truncated frames (see
-  // session-log-repair.js); require a real throw on Node 24+ and always verify
-  // Z_BUF_ERROR handling directly.
-  if (Number(process.versions.node.split('.')[0]) >= 24 || truncationError !== undefined) {
-    assert.ok(truncationError)
-    assert.equal(isZstdDecompressError(truncationError), true, 'real zstd truncation errors remain tolerated')
-  }
+  let truncationOutput
+  try { truncationOutput = zstdDecompressSync(truncated) } catch (error) { truncationError = error }
+  // ...and, where the runtime does throw, that its real error stays tolerated; where it
+  // does not, it can never have produced the whole frame.
+  if (truncationError !== undefined) assert.equal(isZstdDecompressError(truncationError), true, 'real zstd truncation errors remain tolerated')
+  else assert.ok(truncationOutput.length < Buffer.byteLength(sessionLine), 'a truncated frame never yields its full payload')
   assert.equal(isZstdDecompressError(Object.assign(new Error('unexpected end of file'), { code: 'Z_BUF_ERROR' })), true)
+  // A reserved Frame_Header_Descriptor bit is rejected by libzstd itself as soon as the
+  // header is read, independent of streaming/EOF behaviour: a real malformed-frame
+  // error raised on every runtime.
+  const reserved = Buffer.from(whole)
+  reserved[4] |= 0x08
+  let reservedError
+  try { zstdDecompressSync(reserved) } catch (error) { reservedError = error }
+  assert.ok(reservedError, 'libzstd must reject a reserved frame-descriptor bit')
+  assert.equal(isZstdDecompressError(reservedError), true, 'real zstd frame-header errors remain tolerated')
   const corrupt = corruptPayloadByte(zstdFrame(encodeRow({ seq: 0, type: 'turn/start', time: 1, data: { turn: 1 } })))
   let corruptError
   try { zstdDecompressSync(corrupt) } catch (error) { corruptError = error }

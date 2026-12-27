@@ -1,10 +1,10 @@
 // API-level smoke test of the Bot team on a mock bench (dev/bench.sh). It drives the main
 // flows through POST /api/bot, waits for the team to go quiet after each step, and checks
 // the saved state and the mock model's log. Run it on a freshly reset bench whose check
-// line is low enough for a few long replies to cross it, yet well above the ~16k tokens
+// line is low enough for a few long replies to cross it, yet well above the ~32k tokens
 // of system prompt and tools, so a condensed part can fall back below it:
 //
-//   CONTEXT_WINDOW=100000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096
+//   CONTEXT_WINDOW=130000 CHECK_RATIO=0.45 dev/bench.sh smoke 3096 8796 reset && node dev/smoke.mjs smoke 3096
 //
 // `--out <file>` writes a normalized transcript (names instead of ids, sorted where the
 // order depends on timing), so two runs, before and after a refactor, can be diffed.

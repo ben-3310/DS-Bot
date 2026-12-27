@@ -753,7 +753,8 @@ test('a failed task move leaves the earlier part unarchived and marked for retry
   host.rt.moveSchedules = async () => { throw new Error('task storage unavailable') }
   await moveWriter(host, [])
   await until(() => host.warnings.some(line => line.includes('task storage unavailable')))
-  await settle()
+  // The warning precedes the switch's finally block and its durable save.
+  await until(() => typeof host.state().switching.b?.lastError === 'string')
   assert.deepEqual(host.archived, [])
   assert.deepEqual(Object.keys(host.state().switching), ['b'])
   assert.equal(host.state().switching.b.botId, 'b')
