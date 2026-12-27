@@ -2158,6 +2158,77 @@ const trackConfirmWaitTimers = () => {
   }
 }
 
+// Gives the send-confirm budget a clock the test drives. `Date.now()` returns `now`
+// (frozen until `advance(ms)`) only when called from channel.js or bot-tasks.js,
+// the two modules that set the send's single absolute deadline and check it. All
+// other host and DSH code keeps the real clock. The claim and flush wait timers are
+// held, never armed for real: a held claim wait ends only when the step logs its
+// user/message, and a held flush wait times out only when the test calls `fire()`.
+// Without this, a slow event loop decides which phase runs out of budget.
+// Call it before the send, so its deadline is set on this clock.
+const controlConfirmBudgetClock = () => {
+  const realNow = Date.now
+  const outer = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout }
+  let now = realNow.call(Date)
+  const budgetCaller = /[\\/]src[\\/]host[\\/](?:bot-tasks|channel)\.js:/
+  const held = []
+  let inStackCapture = false
+  Date.now = function controlledNow() {
+    // A stack formatter that reads the clock must not recurse into this lookup.
+    if (inStackCapture) return realNow.call(Date)
+    inStackCapture = true
+    let caller
+    try {
+      // [0] is "Error", [1] this function, [2] whoever called Date.now().
+      caller = (new Error().stack ?? '').split('\n')[2] ?? ''
+    } finally {
+      inStackCapture = false
+    }
+    return budgetCaller.test(caller) ? now : realNow.call(Date)
+  }
+  const waitOf = () => {
+    const stack = new Error().stack ?? ''
+    if (stack.includes('waitForHandoffSettlement')) return undefined
+    if (stack.includes('waitForClaimedAdmission')) return 'claim'
+    if (stack.includes('waitForFlushSettlement')) return 'flush'
+    return undefined
+  }
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const wait = typeof fn === 'function' ? waitOf() : undefined
+    if (wait === undefined) return outer.setTimeout(fn, ms, ...args)
+    const record = {
+      wait,
+      ms,
+      at: now,
+      fired: false,
+      cleared: false,
+      fire: () => {
+        record.fired = true
+        fn(...args)
+      },
+    }
+    held.push(record)
+    return record
+  }
+  globalThis.clearTimeout = (handle) => {
+    if (held.includes(handle)) {
+      handle.cleared = true
+      return
+    }
+    return outer.clearTimeout(handle)
+  }
+  return {
+    held,
+    now: () => now,
+    advance: (ms) => { now += ms },
+    restore: () => {
+      Date.now = realNow
+      globalThis.setTimeout = outer.setTimeout
+      globalThis.clearTimeout = outer.clearTimeout
+    },
+  }
+}
+
 test('Issue #3442: a send racing an automatic part switch confirms on the replacement part once the running handoff places it there', async (t) => {
   const host = await createRealDshWebHost(t)
   const chief = await warmUpChief(host)
@@ -2709,6 +2780,10 @@ test('Issue #3442 / PR #3554 P1: aborting a send, disposing the host, or sharing
     await idle()
 
     // 2) Claim wait + flush wait draw from ONE shared deadline, not two sequential budgets.
+    //    The claiming step uses 450ms of the 800ms budget, so the flush gets only the
+    //    350ms left and times out at the deadline. The budget runs on a clock the test
+    //    drives (see controlConfirmBudgetClock), so a slow event loop cannot use up the
+    //    budget before the flush starts.
     const sharedRid = `shared-claim-flush-${randomUUID()}`
     const sharedBody = `SHARED-CLAIM-FLUSH-${randomUUID()}`
     const hold = holdClaimingStep(host, sharedRid)
@@ -2722,24 +2797,52 @@ test('Issue #3442 / PR #3554 P1: aborting a send, disposing the host, or sharing
       return origFlush(session)
     }
     const budgetMs = 800
+    const claimHoldMs = 450
     host.rt.sendConfirmWaitMs = budgetMs
+    const clock = controlConfirmBudgetClock()
     try {
-      const started = Date.now()
+      const heldOf = wait => clock.held.filter(record => record.wait === wait)
+      const started = clock.now()
+      let sendSettled = false
       const pendingSend = host.postBot('send', { sessionId: chief.id, requestId: sharedRid, text: sharedBody })
+      pendingSend.then(() => { sendSettled = true }, () => { sendSettled = true })
       await hold.entered
-      await delay(450)
+      await settle(() => heldOf('claim').length === 1, 5000, 'the send never started waiting on the held claiming step')
+      const [claimTimer] = heldOf('claim')
+      assert.equal(claimTimer.at, started)
+      assert.equal(claimTimer.ms, budgetMs, 'the claim wait starts with the whole budget')
+
+      // The claiming step uses `claimHoldMs` of the budget, then logs its user/message.
+      clock.advance(claimHoldMs)
       hold.release()
+      await settle(() => trappedShared && heldOf('flush').some(record => !record.cleared), 5000, 'must reach flush after claim finishes')
+      assert.equal(claimTimer.fired, false)
+      assert.equal(claimTimer.cleared, true, 'the logged user/message ends the claim wait before its timer')
+      const openFlush = heldOf('flush').filter(record => !record.cleared)
+      assert.equal(openFlush.length, 1)
+      const [flushTimer] = openFlush
+      assert.equal(flushTimer.at, started + claimHoldMs)
+      assert.equal(flushTimer.ms, budgetMs - claimHoldMs, 'the flush gets only what the claim wait left, not a fresh budget')
+      assert.equal(flushTimer.at + flushTimer.ms, claimTimer.at + claimTimer.ms, 'claim and flush waits end at one absolute deadline')
+
+      // Reach that deadline with the flush still hung: its timer fires and the send answers.
+      clock.advance(flushTimer.ms)
+      flushTimer.fire()
+      await settle(() => sendSettled, 5000, 'the send did not answer once the shared deadline passed')
       const sharedRes = await pendingSend
-      const elapsed = Date.now() - started
+      const elapsed = clock.now() - started
       assert.equal(sharedRes.body.ok, false)
       assert.equal(sharedRes.body.error.code, 'bot/unavailable')
       assert.equal(sharedRes.body.error.details.requestId, sharedRid)
       assert.equal(trappedShared, true, 'must reach flush after claim finishes')
-      assert.ok(elapsed < budgetMs + 450, `claim + flush must share one ${budgetMs}ms budget, took ${elapsed}ms`)
+      assert.equal(elapsed, budgetMs, 'claim and flush must exhaust exactly one shared budget')
+      assert.deepEqual(clock.held.filter(record => !record.cleared), [], 'no claim or flush wait timer may outlive the send')
       const sharedEntry = (await sendUnconfirmedEntries(host)).at(-1)
       assert.match(sharedEntry.text, /reason=flush-timeout/)
+      assert.match(sharedEntry.text, new RegExp(`waited=${budgetMs}ms`))
       assert.match(sharedEntry.text, new RegExp(`limit=${budgetMs}ms`))
     } finally {
+      clock.restore()
       hold.release()
       hold.dispose()
       hungShared.resolve(true)
