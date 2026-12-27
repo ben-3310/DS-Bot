@@ -1,9 +1,9 @@
 // Deterministic, size-balanced sharded runner for ds-bot unit tests.
 // Usage: node scripts/run-tests-shard.mjs --shard <index>/<total> [--concurrency <n>] [--timeout <ms>] [--retries <n>] [--list] [-- <extra node --test args>]
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, posix, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -160,13 +160,55 @@ export function parseCliArgs(argv, env = process.env) {
   return { index, total, concurrency, timeoutMs, retries, listOnly, extraArgs }
 }
 
-function normalizePathKey(filePath, cwd) {
-  const abs = resolve(cwd, filePath)
-  return process.platform === 'win32' ? abs.toLowerCase() : abs
+function defaultRealpaths(abs) {
+  const out = []
+  // Both variants: the JS realpath mirrors Node's module resolver, while the native one also
+  // expands Windows 8.3 short names (e.g. RUNNER~1) that GetFinalPathNameByHandle canonicalizes.
+  for (const real of [realpathSync, realpathSync.native]) {
+    try { out.push(real(abs)) } catch {}
+  }
+  return out
+}
+
+function pathKeys(filePath, cwd, platform, realpaths) {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const abs = pathApi.resolve(cwd, filePath)
+  const keys = new Set([abs])
+  for (const real of realpaths(abs)) {
+    if (typeof real === 'string' && real.length > 0) keys.add(pathApi.resolve(real))
+  }
+  return [...keys].map(key => (platform === 'win32' ? key.toLowerCase() : key))
 }
 
 function hasReporterArg(args) {
   return args.some(arg => arg === '--test-reporter' || arg.startsWith('--test-reporter='))
+}
+
+/**
+ * Map failing-file paths reported by Node back to the selected (cwd-relative) test files.
+ * Node reports the module's resolved location, which is symlink-free (macOS `/var` ->
+ * `/private/var`, `/tmp` -> `/private/tmp`) while `cwd` may be an alias, so each side is
+ * compared by every canonical spelling it has. Anything still unmatched stays unmatched so
+ * the caller keeps refusing to retry an incomplete list.
+ */
+export function matchRecordedFailedFiles(lines, selected, cwd, { platform = process.platform, realpaths = defaultRealpaths } = {}) {
+  const byKey = new Map()
+  for (const file of selected) {
+    for (const key of pathKeys(file, cwd, platform, realpaths)) {
+      if (!byKey.has(key)) byKey.set(key, file)
+    }
+  }
+  const matchedSet = new Set()
+  const unmatched = []
+  for (const rawFile of lines) {
+    const canonical = pathKeys(rawFile, cwd, platform, realpaths)
+      .map(key => byKey.get(key))
+      .find(file => file !== undefined)
+    if (canonical !== undefined) matchedSet.add(canonical)
+    else unmatched.push(rawFile)
+  }
+  const matched = selected.filter(file => matchedSet.has(file))
+  return { matched, unmatched }
 }
 
 function readRecordedFailedFiles(reportPath, selected, cwd) {
@@ -175,17 +217,7 @@ function readRecordedFailedFiles(reportPath, selected, cwd) {
     .split(/\r?\n/u)
     .map(line => line.trim())
     .filter(Boolean)
-  const byKey = new Map(selected.map(file => [normalizePathKey(file, cwd), file]))
-  const matchedSet = new Set()
-  const unmatched = []
-  for (const rawFile of lines) {
-    const key = normalizePathKey(rawFile, cwd)
-    const canonical = byKey.get(key)
-    if (canonical) matchedSet.add(canonical)
-    else unmatched.push(rawFile)
-  }
-  const matched = selected.filter(file => matchedSet.has(file))
-  return { matched, unmatched }
+  return matchRecordedFailedFiles(lines, selected, cwd)
 }
 
 function formatFlakeWarning(file, attempt, maxRetries, env = process.env) {
