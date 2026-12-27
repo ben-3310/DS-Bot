@@ -2835,7 +2835,7 @@ test('Issue #3442 / PR #3554 P1: aborting a send, disposing the host, or sharing
       assert.equal(sharedRes.body.error.code, 'bot/unavailable')
       assert.equal(sharedRes.body.error.details.requestId, sharedRid)
       assert.equal(trappedShared, true, 'must reach flush after claim finishes')
-      assert.ok(elapsed < budgetMs + claimHoldMs, `claim + flush must share one ${budgetMs}ms budget, took ${elapsed}ms`)
+      assert.equal(elapsed, budgetMs, 'claim and flush must exhaust exactly one shared budget')
       assert.deepEqual(clock.held.filter(record => !record.cleared), [], 'no claim or flush wait timer may outlive the send')
       const sharedEntry = (await sendUnconfirmedEntries(host)).at(-1)
       assert.match(sharedEntry.text, /reason=flush-timeout/)
