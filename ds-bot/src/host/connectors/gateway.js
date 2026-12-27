@@ -16,6 +16,25 @@ const loadUndici = () => undici ??= import('undici')
 
 const FORWARD_HEADERS = ['mcp-session-id', 'mcp-protocol-version', 'last-event-id', 'accept', 'content-type']
 const RETURN_HEADERS = ['content-type', 'mcp-session-id', 'mcp-protocol-version']
+// MCP 2026-07-28 servers route by headers mirroring the JSON-RPC body and reject
+// requests without them (-32020). Mcp-Param-* names come from each tool's
+// inputSchema, so that family is matched by prefix; nothing else outside the
+// allowlist is forwarded.
+const ROUTING_HEADERS = ['mcp-method', 'mcp-name']
+const ROUTING_PARAM_PREFIX = 'mcp-param-'
+const isRoutingHeader = (name) => ROUTING_HEADERS.includes(name) || (name.startsWith(ROUTING_PARAM_PREFIX) && name.length > ROUTING_PARAM_PREFIX.length)
+
+// Client headers allowed upstream; `skip` drops names managed elsewhere (e.g. session id).
+const pickForwardHeaders = (headers, skip = []) => {
+  const out = {}
+  for (const name of FORWARD_HEADERS) {
+    if (!skip.includes(name) && headers[name] !== undefined) out[name] = headers[name]
+  }
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== undefined && isRoutingHeader(name.toLowerCase())) out[name.toLowerCase()] = value
+  }
+  return out
+}
 const RETRYABLE = new Set(['GET', 'POST', 'DELETE'])
 
 const nonceMatches = (header, nonce) => {
@@ -212,14 +231,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
   const sessions = new Map()
   const active = new Set()
 
-  const snapshotForwardHeaders = (headers) => {
-    const out = {}
-    for (const name of FORWARD_HEADERS) {
-      if (name === 'mcp-session-id') continue
-      if (headers[name] !== undefined) out[name] = headers[name]
-    }
-    return out
-  }
+  const snapshotForwardHeaders = (headers) => pickForwardHeaders(headers, ['mcp-session-id'])
 
   // Re-establishes an expired upstream MCP session transparently using the client's
   // recorded initialize handshake, mapping the client's stable mcp-session-id onto
@@ -378,8 +390,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       target.pathname = `${target.pathname.replace(/\/$/, '')}/${suffix.pathname.replace(/^\//, '')}`
     }
     for (const [key, value] of suffix.searchParams) target.searchParams.append(key, value)
-    const outgoing = { ...entry.headers }
-    for (const name of FORWARD_HEADERS) if (headers[name] !== undefined) outgoing[name] = headers[name]
+    const outgoing = { ...entry.headers, ...pickForwardHeaders(headers) }
     // An address that carries credentials becomes Basic auth, unless an Authorization header is
     // already set, and is cleaned of them so a failure never repeats them in the log.
     if (target.username !== '' || target.password !== '') {
@@ -425,6 +436,15 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     let rpc
     if (req.method === 'POST' && body !== undefined) {
       try { rpc = JSON.parse(body.toString('utf8')) } catch { /* not JSON-RPC */ }
+    }
+    // Validate before saving session snapshots: a refused request must never be
+    // replayed later. Routing proxies and the read-only gate must agree on the call.
+    if (limited && req.method === 'POST' && body !== undefined
+      && ((req.headers['mcp-method'] !== undefined && req.headers['mcp-method'] !== rpc?.method)
+        || (rpc?.method === 'tools/call' && req.headers['mcp-name'] !== undefined && req.headers['mcp-name'] !== rpc.params?.name))) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc?.id ?? null, error: { code: -32600, message: `The ${id} connector is read-only: routing headers must match the request body.` } }))
+      return
     }
     if (matchesSession && typeof req.headers['mcp-protocol-version'] === 'string' && req.headers['mcp-protocol-version'] !== '') {
       session.protocolVersion = req.headers['mcp-protocol-version']
