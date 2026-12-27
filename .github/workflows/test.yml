@@ -1,4 +1,5 @@
 name: Test
+run-name: Test · ${{ github.event.inputs.ref || github.head_ref || github.ref_name }} · ${{ github.event_name }}
 
 on:
   push:

@@ -38,6 +38,8 @@ concurrency:
 jobs:
   plan:
     name: Plan Alpha release from dev
+    # Fork CI must not start publishing releases when Actions is enabled.
+    if: github.repository == 'Fei-Craft/DS-Bot'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
