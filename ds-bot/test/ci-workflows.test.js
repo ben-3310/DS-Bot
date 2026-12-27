@@ -374,6 +374,7 @@ describe('CI workflow separation and path classification', () => {
     // Alpha release workflow contract: minimal top-level permissions, twice-daily CST schedule (10:00 & 18:30 -> 02:00 & 10:30 UTC),
     // pre-release only, never Latest, no inline ${{ }} in run:, alpha update metadata, and detached tag without pushing to dev/main.
     assert.equal(alphaWf.permissions.contents, 'read')
+    assert.equal(alphaWf.jobs.plan.if, "github.repository == 'Fei-Craft/DS-Bot'")
     assert.equal(alphaWf.jobs.publish.permissions?.contents, 'write')
     assert.equal(alphaWf.jobs['publish-npm'].permissions?.['id-token'], 'write')
     assert.equal(alphaWf.jobs['publish-macos-x64'].permissions?.contents, 'write')
